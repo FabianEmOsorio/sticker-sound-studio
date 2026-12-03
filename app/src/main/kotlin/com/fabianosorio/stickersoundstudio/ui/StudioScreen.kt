@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -36,8 +37,10 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.AlertDialog
@@ -54,7 +57,10 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,21 +69,25 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.fabianosorio.stickersoundstudio.media.PreviewAudioMixer
+import com.fabianosorio.stickersoundstudio.media.VoiceRecorderHelper
 import com.fabianosorio.stickersoundstudio.model.BaseMediaSource
 import com.fabianosorio.stickersoundstudio.model.EditorTab
 import com.fabianosorio.stickersoundstudio.model.ExportQuality
 import com.fabianosorio.stickersoundstudio.model.ExportState
 import com.fabianosorio.stickersoundstudio.model.StickerProjectState
+import com.fabianosorio.stickersoundstudio.ui.components.MediaSourcePickerSheet
 import com.fabianosorio.stickersoundstudio.ui.components.MultiTrackTimeline
+import com.fabianosorio.stickersoundstudio.ui.components.PickerTarget
+import com.fabianosorio.stickersoundstudio.ui.components.SourcePickerCallbacks
 import com.fabianosorio.stickersoundstudio.ui.components.StudioPreviewCanvas
 import com.fabianosorio.stickersoundstudio.ui.components.ToolPanelContainer
 import com.fabianosorio.stickersoundstudio.ui.components.formatSec
@@ -94,35 +104,98 @@ import com.fabianosorio.stickersoundstudio.ui.theme.StudioSurfaceVariant
 import com.fabianosorio.stickersoundstudio.ui.theme.TextPrimary
 import com.fabianosorio.stickersoundstudio.ui.theme.TextSecondary
 import kotlinx.coroutines.delay
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+data class SharedIncomingMedia(
+    val uri: Uri,
+    val isVideo: Boolean
+)
 
 @Composable
-fun StudioScreen(viewModel: StudioViewModel = viewModel()) {
+fun StudioScreen(
+    incomingShare: SharedIncomingMedia? = null,
+    onConsumeIncomingShare: () -> Unit = {},
+    viewModel: StudioViewModel = viewModel()
+) {
     val state by viewModel.state.collectAsState()
     val context = LocalContext.current
 
-    // Universal Document Pickers (compatible with Huawei EMUI, Xiaomi MIUI/HyperOS, and Nothing OS)
-    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri?.let {
-            tryPersistPermission(context, it)
-            viewModel.loadBaseVideo(it)
+    // Consume videos/images shared directly from Google Photos, Gallery, Telegram, etc.
+    LaunchedEffect(incomingShare) {
+        if (incomingShare != null) {
+            if (incomingShare.isVideo) {
+                viewModel.loadBaseVideo(incomingShare.uri)
+            } else {
+                viewModel.loadBaseImage(incomingShare.uri)
+            }
+            onConsumeIncomingShare()
         }
     }
-    val baseImagePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri?.let {
-            tryPersistPermission(context, it)
-            viewModel.loadBaseImage(it)
+
+    // Active picker modal & pending target
+    var sheetTarget by remember { mutableStateOf<PickerTarget?>(null) }
+    var pendingPickerTarget by remember { mutableStateOf(PickerTarget.BASE_VIDEO) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var showVoiceRecorderDialog by remember { mutableStateOf(false) }
+
+    val handlePickedUri: (PickerTarget, Uri) -> Unit = { target, uri ->
+        tryPersistPermission(context, uri)
+        when (target) {
+            PickerTarget.BASE_VIDEO -> viewModel.loadBaseVideo(uri)
+            PickerTarget.BASE_IMAGE -> viewModel.loadBaseImage(uri)
+            PickerTarget.OVERLAY_IMAGE -> viewModel.addImageOverlay(uri)
+            PickerTarget.AUDIO_LAYER -> viewModel.addAudioLayer(uri)
         }
     }
-    val overlayImagePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri?.let {
-            tryPersistPermission(context, it)
-            viewModel.addImageOverlay(it)
+
+    // 1. Modern Photo Picker (Gallery + Google Photos cloud albums!)
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        uri?.let { handlePickedUri(pendingPickerTarget, it) }
+    }
+
+    // 2. Classic GetContent (Lets user pick Google Photos, Huawei/Xiaomi Gallery, Drive, etc.)
+    val galleryAppsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        uri?.let { handlePickedUri(pendingPickerTarget, it) }
+    }
+
+    // 3. Full File Explorer (OpenDocument: Downloads, WhatsApp, Telegram, SD card)
+    val filesLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        uri?.let { handlePickedUri(pendingPickerTarget, it) }
+    }
+
+    // 4. Camera Capture (Video & Photo)
+    val captureVideoLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CaptureVideo()
+    ) { success ->
+        val uri = pendingCameraUri
+        if (success && uri != null) {
+            handlePickedUri(pendingPickerTarget, uri)
         }
     }
-    val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri?.let {
-            tryPersistPermission(context, it)
-            viewModel.addAudioLayer(it)
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { success ->
+        val uri = pendingCameraUri
+        if (success && uri != null) {
+            handlePickedUri(pendingPickerTarget, uri)
+        }
+    }
+
+    // 5. Microphone permission for built-in voice recorder
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            showVoiceRecorderDialog = true
         }
     }
 
@@ -147,16 +220,89 @@ fun StudioScreen(viewModel: StudioViewModel = viewModel()) {
 
     if (state.baseMedia == null) {
         WelcomeHomeScreen(
-            onPickVideo = { videoPicker.launch(arrayOf("video/*")) },
-            onPickImage = { baseImagePicker.launch(arrayOf("image/*")) }
+            onPickVideo = { sheetTarget = PickerTarget.BASE_VIDEO },
+            onPickImage = { sheetTarget = PickerTarget.BASE_IMAGE }
         )
     } else {
         ActiveEditorScreen(
             state = state,
             viewModel = viewModel,
-            onPickImageOverlay = { overlayImagePicker.launch(arrayOf("image/*")) },
-            onPickAudioLayer = { audioPicker.launch(arrayOf("audio/*")) },
+            onPickImageOverlay = { sheetTarget = PickerTarget.OVERLAY_IMAGE },
+            onPickAudioLayer = { sheetTarget = PickerTarget.AUDIO_LAYER },
             onExportClick = triggerExport
+        )
+    }
+
+    // Smart Multi-Source Picker Bottom Sheet
+    val currentSheet = sheetTarget
+    if (currentSheet != null) {
+        MediaSourcePickerSheet(
+            target = currentSheet,
+            callbacks = SourcePickerCallbacks(
+                onPickFromPhotoPicker = {
+                    pendingPickerTarget = currentSheet
+                    val mediaType = when (currentSheet) {
+                        PickerTarget.BASE_VIDEO -> ActivityResultContracts.PickVisualMedia.VideoOnly
+                        PickerTarget.BASE_IMAGE, PickerTarget.OVERLAY_IMAGE -> ActivityResultContracts.PickVisualMedia.ImageOnly
+                        PickerTarget.AUDIO_LAYER -> ActivityResultContracts.PickVisualMedia.VideoOnly
+                    }
+                    photoPickerLauncher.launch(PickVisualMediaRequest(mediaType))
+                },
+                onPickFromGalleryApps = {
+                    pendingPickerTarget = currentSheet
+                    val mime = when (currentSheet) {
+                        PickerTarget.BASE_VIDEO -> "video/*"
+                        PickerTarget.BASE_IMAGE, PickerTarget.OVERLAY_IMAGE -> "image/*"
+                        PickerTarget.AUDIO_LAYER -> "audio/*"
+                    }
+                    galleryAppsLauncher.launch(mime)
+                },
+                onPickFromFiles = {
+                    pendingPickerTarget = currentSheet
+                    val mime = when (currentSheet) {
+                        PickerTarget.BASE_VIDEO -> arrayOf("video/*")
+                        PickerTarget.BASE_IMAGE, PickerTarget.OVERLAY_IMAGE -> arrayOf("image/*")
+                        PickerTarget.AUDIO_LAYER -> arrayOf("audio/*", "video/*")
+                    }
+                    filesLauncher.launch(mime)
+                },
+                onCaptureCamera = {
+                    pendingPickerTarget = currentSheet
+                    val ext = if (currentSheet == PickerTarget.BASE_VIDEO) "mp4" else "jpg"
+                    val uri = createTempCaptureUri(context, ext)
+                    pendingCameraUri = uri
+                    if (currentSheet == PickerTarget.BASE_VIDEO) {
+                        captureVideoLauncher.launch(uri)
+                    } else {
+                        takePictureLauncher.launch(uri)
+                    }
+                },
+                onExtractAudioFromVideo = {
+                    pendingPickerTarget = PickerTarget.AUDIO_LAYER
+                    photoPickerLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                    )
+                },
+                onRecordVoice = {
+                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                        showVoiceRecorderDialog = true
+                    } else {
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                }
+            ),
+            onDismiss = { sheetTarget = null }
+        )
+    }
+
+    // Built-in Voice Recorder Dialog
+    if (showVoiceRecorderDialog) {
+        VoiceRecorderDialog(
+            onSaved = { uri ->
+                showVoiceRecorderDialog = false
+                viewModel.addAudioLayer(uri)
+            },
+            onDismiss = { showVoiceRecorderDialog = false }
         )
     }
 
@@ -168,6 +314,125 @@ fun StudioScreen(viewModel: StudioViewModel = viewModel()) {
             onShare = { uri -> shareExportedVideo(context, uri) }
         )
     }
+}
+
+@Composable
+private fun VoiceRecorderDialog(
+    onSaved: (Uri) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val recorder = remember { VoiceRecorderHelper(context) }
+    var isRecording by remember { mutableStateOf(false) }
+    var elapsedMs by remember { mutableLongStateOf(0L) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            recorder.stopAndDiscard()
+        }
+    }
+
+    LaunchedEffect(isRecording) {
+        if (isRecording) {
+            val start = System.currentTimeMillis()
+            while (isRecording) {
+                elapsedMs = System.currentTimeMillis() - start
+                if (elapsedMs >= 15000L) {
+                    isRecording = false
+                    recorder.stopAndSave()?.let(onSaved)
+                    break
+                }
+                delay(80L)
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = {
+            recorder.stopAndDiscard()
+            onDismiss()
+        },
+        containerColor = StudioSurface,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Mic, contentDescription = null, tint = AccentRose)
+                Spacer(Modifier.width(8.dp))
+                Text("Grabar nota de voz", color = TextPrimary, fontWeight = FontWeight.Bold)
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = formatSec(elapsedMs),
+                    color = if (isRecording) AccentRose else TextPrimary,
+                    fontSize = 32.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+                Text(
+                    text = if (isRecording) {
+                        "Grabando... (máximo 15s)"
+                    } else {
+                        "Toca 'Grabar' para capturar tu voz o efecto de sonido."
+                    },
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+                errorMsg?.let {
+                    Text(it, color = AccentRose, fontSize = 12.sp)
+                }
+            }
+        },
+        confirmButton = {
+            if (!isRecording) {
+                Button(
+                    onClick = {
+                        val started = recorder.startRecording()
+                        if (started) {
+                            errorMsg = null
+                            isRecording = true
+                        } else {
+                            errorMsg = "No se pudo iniciar el micrófono."
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentRose, contentColor = Color.White)
+                ) {
+                    Icon(Icons.Rounded.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Grabar", fontWeight = FontWeight.Bold)
+                }
+            } else {
+                Button(
+                    onClick = {
+                        isRecording = false
+                        val uri = recorder.stopAndSave()
+                        if (uri != null) {
+                            onSaved(uri)
+                        } else {
+                            errorMsg = "La grabación fue muy corta."
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = Color(0xFF062110))
+                ) {
+                    Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Guardar audio", fontWeight = FontWeight.Bold)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = {
+                recorder.stopAndDiscard()
+                onDismiss()
+            }) {
+                Text("Cancelar", color = TextSecondary)
+            }
+        }
+    )
 }
 
 @Composable
@@ -220,14 +485,14 @@ private fun WelcomeHomeScreen(
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
             StartModeCard(
                 title = "Crear desde Video",
-                subtitle = "Recorta el área, acelera para ajustar al límite, añade textos, imágenes y más audios.",
+                subtitle = "Desde Galería, Google Fotos, archivos o cámara. Recorta, acelera y mezcla audios.",
                 icon = Icons.Rounded.VideoLibrary,
                 accent = AccentGreen,
                 onClick = onPickVideo
             )
             StartModeCard(
                 title = "Imagen + Audio",
-                subtitle = "Convierte una foto o meme en sticker animado con una o varias pistas de sonido.",
+                subtitle = "Elige una foto o meme y combínalo con música, voz grabada o sonido de otro video.",
                 icon = Icons.Rounded.Image,
                 accent = AccentCyan,
                 onClick = onPickImage
@@ -244,13 +509,13 @@ private fun WelcomeHomeScreen(
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Text(
-                "Flujo rápido hacia WhatsApp",
+                "Atajo rápido",
                 color = TextPrimary,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold
             )
             Text(
-                "1. Edita y exporta tu MP4 (se guarda directo en Galería).\n2. Abre WhatsApp → Stickers → Crear.\n3. Selecciona tu video reciente y confirma.",
+                "También puedes abrir cualquier video o imagen desde Google Fotos, Galería o Telegram y tocar Compartir → Sticker Sound Studio.",
                 color = TextSecondary,
                 fontSize = 12.sp,
                 lineHeight = 18.sp
@@ -306,7 +571,6 @@ private fun ActiveEditorScreen(
     val context = LocalContext.current
     val baseMedia = state.baseMedia
 
-    // ExoPlayer for base video preview
     val exoPlayer = remember {
         ExoPlayer.Builder(context).build().apply {
             repeatMode = Player.REPEAT_MODE_OFF
@@ -321,7 +585,6 @@ private fun ActiveEditorScreen(
         }
     }
 
-    // Load video into ExoPlayer when baseMedia changes
     LaunchedEffect(baseMedia) {
         if (baseMedia is BaseMediaSource.Video) {
             exoPlayer.setMediaItem(MediaItem.fromUri(baseMedia.uri))
@@ -333,7 +596,6 @@ private fun ActiveEditorScreen(
         }
     }
 
-    // Sync extra audio layers into PreviewAudioMixer
     LaunchedEffect(state.audioLayers) {
         audioMixer.syncLayers(state.audioLayers)
         val baseAudio = state.audioLayers.firstOrNull { it.isBaseVideoAudio }
@@ -344,12 +606,10 @@ private fun ActiveEditorScreen(
         }
     }
 
-    // Sync playback speed
     LaunchedEffect(state.effectiveSpeed) {
         exoPlayer.setPlaybackSpeed(state.effectiveSpeed.coerceIn(0.5f, 6f))
     }
 
-    // Playhead loop & synchronization
     LaunchedEffect(state.isPlaying, state.finalDurationMs, state.baseTrimStartMs, state.effectiveSpeed, baseMedia) {
         if (state.isPlaying) {
             if (baseMedia is BaseMediaSource.Video) {
@@ -395,7 +655,6 @@ private fun ActiveEditorScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // 1. Top App Bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -414,7 +673,6 @@ private fun ActiveEditorScreen(
                 )
             }
 
-            // Quality quick toggle pill
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
@@ -450,7 +708,6 @@ private fun ActiveEditorScreen(
             }
         }
 
-        // 2. Interactive Preview Canvas (~34% height)
         StudioPreviewCanvas(
             state = state,
             exoPlayer = if (baseMedia is BaseMediaSource.Video) exoPlayer else null,
@@ -474,7 +731,6 @@ private fun ActiveEditorScreen(
                 .weight(0.38f)
         )
 
-        // 3. Multi-track Visual Timeline
         MultiTrackTimeline(
             state = state,
             onTogglePlay = { viewModel.setPlaying(!state.isPlaying) },
@@ -491,7 +747,6 @@ private fun ActiveEditorScreen(
             onSelectTab = { viewModel.selectTab(it) }
         )
 
-        // 4. Contextual Tool Panel (~36% height)
         ToolPanelContainer(
             state = state,
             viewModel = viewModel,
@@ -502,7 +757,6 @@ private fun ActiveEditorScreen(
                 .weight(0.42f)
         )
 
-        // 5. Bottom Tab Bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -704,6 +958,13 @@ private fun ExportStatusDialog(
             }
         }
     )
+}
+
+private fun createTempCaptureUri(context: Context, ext: String): Uri {
+    val dir = File(context.cacheDir, "captures").apply { mkdirs() }
+    val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+    val file = File(dir, "capture_$ts.$ext")
+    return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
 }
 
 private fun tryPersistPermission(context: Context, uri: Uri) {

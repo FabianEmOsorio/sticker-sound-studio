@@ -9,10 +9,11 @@ WhatsApp ofrece un recortador básico que únicamente permite seleccionar un vid
 
 ## 2. Flujos Paso a Paso
 
-### 2.1. Selección de Fuente Base
+### 2.1. Selección de Fuente Base y Multi-Origen
 1. Al abrir la app, el usuario elige cómo iniciar su sticker:
-   - **Desde Video**: selecciona un video de su galería (MP4/MOV/WEBM).
-   - **Imagen + Audio**: selecciona una imagen estática (JPG/PNG/WEBP) y opcionalmente un archivo de audio (MP3/M4A/WAV/OGG) para animarla como sticker con sonido.
+   - **Desde Video**: selecciona un video desde **Galería / Google Fotos** (Photo Picker nativo con acceso a la nube), **Otras apps** (Google Fotos, Galería Huawei/Xiaomi, Google Drive), **Explorador de archivos** o **Cámara en vivo**.
+   - **Imagen + Audio**: selecciona una imagen estática (JPG/PNG/WEBP) desde cualquiera de las fuentes anteriores o tomada con cámara, y añade una o varias pistas de sonido (archivo de audio, **audio extraído de un video** o **nota de voz grabada en vivo**).
+   - **Atajo directo por Compartir (`ACTION_SEND`)**: el usuario puede abrir un video o imagen en Google Fotos, Galería o Telegram y pulsar *Compartir → Sticker Sound Studio* para cargarlo al instante.
 2. El sistema carga la fuente en el lienzo de previsualización interactivo y calcula su duración original.
 
 ### 2.2. Encuadre y Recorte de Área (Crop & Zoom)
